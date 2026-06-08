@@ -2,20 +2,28 @@ package com.ddz.server;
 
 import cn.hutool.core.util.IdUtil;
 import com.ddz.common.Card;
+import com.ddz.common.Gift;
 import com.ddz.common.Message;
 import com.ddz.common.MessageType;
 import com.ddz.common.Player;
+import com.ddz.common.Spectator;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 public class GameRoom {
     private static final int NUM_PLAYERS = 3;
+    private static final int SNAPSHOT_HISTORY_SIZE = 30;
+    private static final int MAX_SPECTATORS = 500;
+
     private final Map<String, ClientHandler> players = new ConcurrentHashMap<>();
     private final List<String> playerIds = new ArrayList<>();
+    private final Map<String, SpectatorHandler> spectators = new ConcurrentHashMap<>();
 
     private GameState gameState = GameState.WAITING;
     private final Set<String> readyPlayers = new CopyOnWriteArraySet<>();
@@ -32,6 +40,11 @@ public class GameRoom {
     private String lastPlayerId = null;
     private List<Card> lastPlayedCards = new ArrayList<>();
     private CardLogic.Play lastPlayType = null;
+
+    private int stateVersion = 0;
+    private GameStateSnapshot lastSnapshot = null;
+    private final LinkedList<GameStateSnapshot> snapshotHistory = new LinkedList<>();
+    private final ExecutorService spectatorBroadcastPool = Executors.newFixedThreadPool(4);
 
     private enum GameState {
         WAITING, BIDDING, PLAYING, INTERMISSION
@@ -64,6 +77,100 @@ public class GameRoom {
             this.gameState = GameState.INTERMISSION;
             broadcastAll(new Message(MessageType.PROMPT, "玩家已满，请输入 'ready' 开始第一局游戏！"));
         }
+    }
+
+    public synchronized void addSpectator(SpectatorHandler handler) {
+        if (spectators.size() >= MAX_SPECTATORS) {
+            handler.sendMessage(new Message(MessageType.PROMPT, "观战人数已满，请稍后再试"));
+            try { handler.getSocket().close(); } catch (Exception e) {}
+            return;
+        }
+
+        String specId = "s_" + IdUtil.simpleUUID().substring(0, 6);
+        handler.getSpectator().setId(specId);
+        spectators.put(specId, handler);
+
+        System.out.println("观众 " + handler.getSpectator().getName() + "(" + specId + ") 加入观战. 当前观众: " + spectators.size());
+
+        Map<String, Object> regPayload = new HashMap<>();
+        regPayload.put("spectatorId", specId);
+        regPayload.put("spectatorCount", spectators.size());
+        handler.sendMessage(new Message(MessageType.SPECTATOR_REGISTER_SUCCESS, regPayload));
+
+        if (lastSnapshot != null) {
+            handler.getSpectator().setLastStateVersion(0);
+            handler.sendMessage(lastSnapshot.toFullMessage());
+        }
+
+        Map<String, Object> joinPayload = new HashMap<>();
+        joinPayload.put("spectatorId", specId);
+        joinPayload.put("name", handler.getSpectator().getName());
+        joinPayload.put("count", spectators.size());
+        broadcastSpectators(new Message(MessageType.SPECTATOR_JOIN, joinPayload));
+        broadcastPlayers(new Message(MessageType.SPECTATOR_JOIN, joinPayload));
+
+        broadcastSpectatorList();
+    }
+
+    public synchronized void removeSpectator(String spectatorId) {
+        SpectatorHandler handler = spectators.remove(spectatorId);
+        if (handler != null) {
+            System.out.println("观众 " + handler.getSpectator().getName() + "(" + spectatorId + ") 离开观战. 当前观众: " + spectators.size());
+
+            Map<String, Object> leavePayload = new HashMap<>();
+            leavePayload.put("spectatorId", spectatorId);
+            leavePayload.put("name", handler.getSpectator().getName());
+            leavePayload.put("count", spectators.size());
+            broadcastSpectators(new Message(MessageType.SPECTATOR_LEAVE, leavePayload));
+            broadcastPlayers(new Message(MessageType.SPECTATOR_LEAVE, leavePayload));
+
+            broadcastSpectatorList();
+        }
+    }
+
+    private void broadcastSpectatorList() {
+        List<Map<String, String>> list = new ArrayList<>();
+        for (SpectatorHandler h : spectators.values()) {
+            Map<String, String> entry = new HashMap<>();
+            entry.put("id", h.getSpectator().getId());
+            entry.put("name", h.getSpectator().getName());
+            list.add(entry);
+        }
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("spectators", list);
+        payload.put("count", spectators.size());
+        Message msg = new Message(MessageType.SPECTATOR_LIST, payload);
+        broadcastSpectators(msg);
+    }
+
+    public void handleDanmaku(String senderId, String text) {
+        SpectatorHandler sender = spectators.get(senderId);
+        String senderName = sender != null ? sender.getSpectator().getName() : "未知观众";
+
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("senderId", senderId);
+        payload.put("senderName", senderName);
+        payload.put("text", text);
+        Message danmakuMsg = new Message(MessageType.DANMAKU_BROADCAST, payload);
+
+        broadcastSpectators(danmakuMsg);
+        broadcastPlayers(danmakuMsg);
+    }
+
+    public void handleGift(String senderId, Gift gift) {
+        SpectatorHandler sender = spectators.get(senderId);
+        String senderName = sender != null ? sender.getSpectator().getName() : "未知观众";
+
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("senderId", senderId);
+        payload.put("senderName", senderName);
+        payload.put("giftName", gift.getName());
+        payload.put("giftValue", gift.getValue());
+        payload.put("giftIcon", gift.getIcon());
+        Message giftMsg = new Message(MessageType.GIFT_BROADCAST, payload);
+
+        broadcastSpectators(giftMsg);
+        broadcastPlayers(giftMsg);
     }
 
     public synchronized void handleReady(String playerId) {
@@ -135,6 +242,7 @@ public class GameRoom {
 
         currentPlayerIndex = new Random().nextInt(NUM_PLAYERS);
         promptNextBidder();
+        pushStateToSpectators();
     }
 
     private void promptNextBidder() {
@@ -168,6 +276,7 @@ public class GameRoom {
 
         currentPlayerIndex = (currentPlayerIndex + 1) % NUM_PLAYERS;
         promptNextBidder();
+        pushStateToSpectators();
     }
 
     private void determineLandlord() {
@@ -195,6 +304,7 @@ public class GameRoom {
 
         gameState = GameState.PLAYING;
         broadcastGameState();
+        pushStateToSpectators();
     }
 
     public synchronized void handlePlay(String playerId, List<Card> cards) {
@@ -262,28 +372,19 @@ public class GameRoom {
 
         nextTurn();
         broadcastGameState();
+        pushStateToSpectators();
     }
 
-    /**
-     * 【新增】安全地检查玩家是否拥有要出的所有牌（检查数量）
-     * @param hand 玩家的手牌
-     * @param cardsToPlay 玩家要出的牌
-     * @return 如果拥有，返回true，否则返回false
-     */
     private boolean playerHasCards(List<Card> hand, List<Card> cardsToPlay) {
         if (cardsToPlay.isEmpty()) return true;
-        // 统计手牌中每张牌的数量
         Map<Card, Long> handCounts = hand.stream()
                 .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
-        // 统计要出的牌中每张牌的数量
-        Map<Card, Long> playCounts = cardsToPlay.stream()
+        Map<Card, Long> playCountsMap = cardsToPlay.stream()
                 .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
 
-        // 检查要出的每一种牌
-        for (Map.Entry<Card, Long> entry : playCounts.entrySet()) {
+        for (Map.Entry<Card, Long> entry : playCountsMap.entrySet()) {
             Card card = entry.getKey();
             Long countNeeded = entry.getValue();
-            // 如果手牌中没有这张牌，或者数量不够，则验证失败
             if (!handCounts.containsKey(card) || handCounts.get(card) < countNeeded) {
                 return false;
             }
@@ -336,6 +437,7 @@ public class GameRoom {
 
         broadcastAll(new Message(MessageType.GAME_OVER, payload));
         System.out.println("游戏结束，胜利者: " + winner.getName());
+        pushStateToSpectators();
     }
 
     public synchronized void handlePass(String playerId) {
@@ -365,6 +467,7 @@ public class GameRoom {
         }
 
         broadcastGameState();
+        pushStateToSpectators();
     }
 
     private void nextTurn() {
@@ -386,6 +489,68 @@ public class GameRoom {
         broadcastAll(new Message(MessageType.GAME_UPDATE, payload));
     }
 
+    private GameStateSnapshot buildSnapshot() {
+        Map<String, Integer> handsCount = new HashMap<>();
+        for (String pid : playerIds) {
+            handsCount.put(pid, players.get(pid).getHand().size());
+        }
+
+        return new GameStateSnapshot(
+                ++stateVersion,
+                gameState.name(),
+                currentPlayerIndex >= 0 && currentPlayerIndex < playerIds.size() ? playerIds.get(currentPlayerIndex) : null,
+                lastPlayerId,
+                lastPlayedCards,
+                handsCount,
+                landlordId,
+                landlordCards,
+                getPlayerNamesMap(),
+                baseBid,
+                scoreMultiplier
+        );
+    }
+
+    private void pushStateToSpectators() {
+        final GameStateSnapshot snapshot = buildSnapshot();
+
+        synchronized (snapshotHistory) {
+            snapshotHistory.addLast(snapshot);
+            while (snapshotHistory.size() > SNAPSHOT_HISTORY_SIZE) {
+                snapshotHistory.pollFirst();
+            }
+        }
+        lastSnapshot = snapshot;
+
+        spectatorBroadcastPool.execute(() -> {
+            for (SpectatorHandler handler : spectators.values()) {
+                try {
+                    int spectatorVersion = handler.getSpectator().getLastStateVersion();
+                    GameStateSnapshot prevSnap = findSnapshot(spectatorVersion);
+
+                    if (prevSnap == null || spectatorVersion == 0) {
+                        handler.sendMessage(snapshot.toFullMessage());
+                    } else {
+                        Map<String, Object> diff = GameStateSnapshot.computeDiff(prevSnap, snapshot);
+                        handler.sendMessage(GameStateSnapshot.toDiffMessage(diff));
+                    }
+                    handler.getSpectator().setLastStateVersion(snapshot.getVersion());
+                } catch (Exception e) {
+                    System.err.println("推送状态给观众异常: " + e.getMessage());
+                }
+            }
+        });
+    }
+
+    private GameStateSnapshot findSnapshot(int version) {
+        if (version <= 0) return null;
+        synchronized (snapshotHistory) {
+            for (GameStateSnapshot s : snapshotHistory) {
+                if (s.getVersion() == version) return s;
+            }
+        }
+        return null;
+    }
+
     public void handleChat(String senderId, String text) {
         Map<String, Object> payload = new HashMap<>();
         payload.put("senderId", senderId);
@@ -404,6 +569,7 @@ public class GameRoom {
             if (gameState != GameState.WAITING && players.size() < NUM_PLAYERS) {
                 gameState = GameState.INTERMISSION;
                 broadcastAll(new Message(MessageType.PROMPT, "玩家 " + playerName + " 已离开游戏，本局游戏结束。等待新玩家加入..."));
+                pushStateToSpectators();
             }
         }
     }
@@ -421,7 +587,18 @@ public class GameRoom {
     }
 
     private void broadcastAll(Message message) {
+        broadcastPlayers(message);
+        broadcastSpectators(message);
+    }
+
+    private void broadcastPlayers(Message message) {
         for (ClientHandler handler : players.values()) {
+            handler.sendMessage(message);
+        }
+    }
+
+    private void broadcastSpectators(Message message) {
+        for (SpectatorHandler handler : spectators.values()) {
             handler.sendMessage(message);
         }
     }
@@ -429,5 +606,9 @@ public class GameRoom {
     private String formatCardsForPrompt(List<Card> cards) {
         if (cards == null || cards.isEmpty()) return "";
         return cards.stream().map(Card::getDisplay).map(String::valueOf).collect(Collectors.joining(" "));
+    }
+
+    public int getSpectatorCount() {
+        return spectators.size();
     }
 }

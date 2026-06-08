@@ -138,6 +138,26 @@ public class UIRenderer {
                     case CHAT_MESSAGE:
                         System.out.println("\n[聊天] " + getPlayerDisplayName(content.getString("senderId")) + ": " + content.getString("text"));
                         break;
+
+                    case DANMAKU_BROADCAST:
+                        System.out.println("\n[弹幕] " + content.getString("senderName") + ": " + content.getString("text"));
+                        break;
+
+                    case GIFT_BROADCAST:
+                        System.out.println("\n[礼物] " + content.getString("senderName") + " 送出 " + content.getString("giftIcon") + " " + content.getString("giftName") + " (价值: " + content.getIntValue("giftValue") + ")");
+                        break;
+
+                    case SPECTATOR_JOIN:
+                        System.out.println("\n[观众] " + content.getString("name") + " 加入观战 (当前: " + content.getIntValue("count") + "人)");
+                        break;
+
+                    case SPECTATOR_LEAVE:
+                        System.out.println("\n[观众] " + content.getString("name") + " 离开观战 (当前: " + content.getIntValue("count") + "人)");
+                        break;
+
+                    case SPECTATOR_LIST:
+                        System.out.println("\n[观众列表] 共 " + content.getIntValue("count") + " 人观战");
+                        break;
                 }
                 break;
         }
